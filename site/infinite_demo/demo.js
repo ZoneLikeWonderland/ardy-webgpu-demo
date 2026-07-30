@@ -5,6 +5,14 @@ import {
   resolvePostprocessMode,
 } from './postprocess.js';
 import { loadCoreSkinRenderer } from './skin_renderer.js';
+import {
+  TARGET_VELOCITY_DEFAULTS,
+  applyVelocityKey,
+  buildTargetVelocityTrajectory,
+  decodeNormalizedRootVelocity,
+  normalizeVelocityKey,
+  packTargetVelocityConditions,
+} from './target_velocity.js';
 
 const runtimeBase = new URL('../vendor/onnxruntime-web-1.27.0/', import.meta.url).href;
 ort.env.wasm.wasmPaths = runtimeBase;
@@ -19,7 +27,7 @@ const gpuProfilingEnabled = urlOptions.get('profile') === '1';
 // only for the local comparison server and must be explicitly enabled.
 const serverBridgeEnabled = urlOptions.get('bridge') === '1';
 const candidateId = (urlOptions.get('candidate') || '').trim();
-const frontendProtocol = 4;
+const frontendProtocol = 5;
 const modelVisibilityOption = urlOptions.get('mesh');
 const initialModelVisible = modelVisibilityOption === null
   ? localStorage.getItem('ardy-infinite-demo-show-model') !== '0'
@@ -68,6 +76,9 @@ const ui = {
   restart: document.querySelector('#restart-button'),
   clearWaypoints: document.querySelector('#clear-waypoints-button'),
   modelToggle: document.querySelector('#model-toggle-button'),
+  targetVelocityToggle: document.querySelector('#target-velocity-button'),
+  velocityKeys: document.querySelector('#velocity-keys'),
+  velocityKeycaps: [...document.querySelectorAll('[data-velocity-key]')],
   precision: document.querySelector('#precision-select'),
   prompt: document.querySelector('#prompt-select'),
   postprocess: document.querySelector('#postprocess-select'),
@@ -77,6 +88,7 @@ const ui = {
   state: document.querySelector('#state-value'),
   frame: document.querySelector('#frame-value'),
   target: document.querySelector('#target-value'),
+  targetVelocityValue: document.querySelector('#target-velocity-value'),
   timing: document.querySelector('#timing-value'),
   postprocessValue: document.querySelector('#postprocess-value'),
   modelVisibilityValue: document.querySelector('#model-visibility-value'),
@@ -148,7 +160,15 @@ const state = {
   modelRendererReady: false,
   modelCanvasHasFrame: false,
   modelFirstFrameReported: false,
+  targetVelocityEnabled: false,
+  targetVelocityX: 0,
+  targetVelocityZ: 0,
+  targetVelocityGoals: [],
+  targetVelocityLastUpdateFrame: -1,
 };
+const pressedVelocityKeys = new Set();
+const velocityKeyLastHandledAt = new Map();
+let targetVelocityReplanTimer = null;
 const clientId = localStorage.getItem('ardy-infinite-demo-client-id') || crypto.randomUUID();
 localStorage.setItem('ardy-infinite-demo-client-id', clientId);
 
@@ -220,6 +240,149 @@ function updateModelVisibilityUi() {
   ui.modelToggle.textContent = state.modelVisible ? '隐藏人体模型' : '显示人体模型';
   ui.modelToggle.setAttribute('aria-pressed', String(state.modelVisible));
   ui.modelVisibilityValue.textContent = state.modelVisible ? '官方 CoreSkin' : '仅骨架';
+}
+
+function updateTargetVelocityUi() {
+  const enabled = state.targetVelocityEnabled;
+  const magnitude = Math.hypot(state.targetVelocityX, state.targetVelocityZ);
+  ui.targetVelocityToggle.disabled = !state.ready || state.benchmarking;
+  ui.targetVelocityToggle.textContent = enabled ? '键盘控制 T：开启' : '键盘控制 T：关闭';
+  ui.targetVelocityToggle.setAttribute('aria-pressed', String(enabled));
+  ui.velocityKeys.classList.toggle('active', enabled);
+  ui.canvas.classList.toggle('velocity-driving', enabled);
+  ui.targetVelocityValue.textContent = enabled
+    ? `vx ${state.targetVelocityX.toFixed(2)} · vz ${state.targetVelocityZ.toFixed(2)} · ${magnitude.toFixed(2)} m/s`
+    : '关闭 · 按 T 开启';
+  for (const keycap of ui.velocityKeycaps) {
+    keycap.classList.toggle('pressed', pressedVelocityKeys.has(keycap.dataset.velocityKey));
+  }
+}
+
+function rootVelocityFeatureStart() {
+  if (!state.manifest) return -1;
+  const jointCount = state.manifest.skeleton.parents.length;
+  return state.manifest.root_dim + (jointCount - 1) * 3 + jointCount * 6;
+}
+
+/** Original UI initializes the target from the decoded root velocity feature. */
+function currentMotionRootVelocity(frameIndex = state.frameIndex) {
+  const frame = state.motionFrames[frameIndex];
+  const start = rootVelocityFeatureStart();
+  if (!frame || start < 0 || !state.motionStats) return { x: 0, z: 0 };
+  try {
+    return decodeNormalizedRootVelocity({
+      motionFrame: frame,
+      motionMean: state.motionStats.mean,
+      motionStd: state.motionStats.std_eps,
+      startIndex: start,
+    });
+  } catch {
+    return { x: 0, z: 0 };
+  }
+}
+
+/** Original rolling constraint starts from the actual finite-difference velocity. */
+function currentRootFiniteDifferenceVelocity(frameIndex = state.frameIndex) {
+  if (!state.manifest || frameIndex <= 0 || state.motionFrames.length < 2) return { x: 0, z: 0 };
+  const current = currentRootPosition(frameIndex);
+  const previous = currentRootPosition(frameIndex - 1);
+  return {
+    x: (current.x - previous.x) * state.manifest.fps,
+    z: (current.z - previous.z) * state.manifest.fps,
+  };
+}
+
+function refreshTargetVelocityGoals({ force = false, frameIndex = state.frameIndex } = {}) {
+  if (!state.targetVelocityEnabled || !state.manifest) {
+    state.targetVelocityGoals = [];
+    state.targetVelocityLastUpdateFrame = -1;
+    return state.targetVelocityGoals;
+  }
+  const currentFrame = state.motionFrames.length
+    ? Math.max(0, Math.min(state.motionFrames.length - 1, Math.round(frameIndex)))
+    : 0;
+  if (
+    !force
+    && (
+      currentFrame % TARGET_VELOCITY_DEFAULTS.updateIntervalFrames !== 0
+      || currentFrame === state.targetVelocityLastUpdateFrame
+    )
+  ) {
+    return state.targetVelocityGoals;
+  }
+  const trajectory = buildTargetVelocityTrajectory({
+    currentFrame,
+    currentRoot: currentRootPosition(currentFrame),
+    currentVelocity: currentRootFiniteDifferenceVelocity(currentFrame),
+    targetVelocity: { x: state.targetVelocityX, z: state.targetVelocityZ },
+    fps: state.manifest.fps,
+  });
+  state.targetVelocityGoals = trajectory.goals;
+  state.targetVelocityLastUpdateFrame = currentFrame;
+  return state.targetVelocityGoals;
+}
+
+function scheduleTargetVelocityReplan(reason = 'target-velocity') {
+  if (targetVelocityReplanTimer !== null) clearTimeout(targetVelocityReplanTimer);
+  targetVelocityReplanTimer = null;
+  if (!state.ready || !state.motionFrames.length || state.benchmarking) return;
+  targetVelocityReplanTimer = setTimeout(() => {
+    targetVelocityReplanTimer = null;
+    refreshTargetVelocityGoals({ force: true });
+    generateNext(reason);
+  }, 140);
+}
+
+function setTargetVelocityEnabled(enabled, { scheduleReplan = true } = {}) {
+  if (!state.ready || state.benchmarking) return;
+  const next = Boolean(enabled);
+  if (next === state.targetVelocityEnabled) return;
+  state.targetVelocityEnabled = next;
+  pressedVelocityKeys.clear();
+  velocityKeyLastHandledAt.clear();
+  if (next) {
+    const current = currentMotionRootVelocity();
+    state.targetVelocityX = current.x;
+    state.targetVelocityZ = current.z;
+    refreshTargetVelocityGoals({ force: true });
+    log(`键盘目标速度已开启：vx=${current.x.toFixed(2)}, vz=${current.z.toFixed(2)} m/s。方向键调速/转向。`);
+  } else {
+    state.targetVelocityGoals = [];
+    state.targetVelocityLastUpdateFrame = -1;
+    log('键盘目标速度已关闭；后续重规划不再发送 velocity path/heading。');
+  }
+  updateTargetVelocityUi();
+  updateUi();
+  telemetry('report', {
+    event: 'target_velocity_toggled',
+    target_velocity_enabled: next,
+    target_velocity_x: state.targetVelocityX,
+    target_velocity_z: state.targetVelocityZ,
+  });
+  if (scheduleReplan) scheduleTargetVelocityReplan(next ? 'target-velocity-enable' : 'target-velocity-disable');
+}
+
+function applyTargetVelocityKeyboardKey(key) {
+  if (!state.targetVelocityEnabled || state.benchmarking) return false;
+  const next = applyVelocityKey(
+    { x: state.targetVelocityX, z: state.targetVelocityZ },
+    key,
+  );
+  if (!next.action || next.action === 'toggle') return false;
+  state.targetVelocityX = next.x;
+  state.targetVelocityZ = next.z;
+  refreshTargetVelocityGoals({ force: true });
+  updateTargetVelocityUi();
+  updateUi();
+  log(`目标速度 ${next.action}: vx=${next.x.toFixed(2)}, vz=${next.z.toFixed(2)}, speed=${Math.hypot(next.x, next.z).toFixed(2)} m/s`);
+  telemetry('report', {
+    event: 'target_velocity_changed',
+    action: next.action,
+    target_velocity_x: next.x,
+    target_velocity_z: next.z,
+  });
+  scheduleTargetVelocityReplan('target-velocity-keyboard');
+  return true;
 }
 
 function resetModelRenderCache() {
@@ -303,6 +466,9 @@ async function telemetry(kind, payload = {}) {
         frontend_protocol: frontendProtocol,
         postprocess_mode: state.postprocessMode,
         model_visible: state.modelVisible,
+        target_velocity_enabled: state.targetVelocityEnabled,
+        target_velocity_x: state.targetVelocityX,
+        target_velocity_z: state.targetVelocityZ,
         prompt_id: selectedPromptEntry()?.prompt_id ?? null,
         prompt_text: selectedPromptEntry()?.text ?? null,
         ...payload,
@@ -598,6 +764,7 @@ async function loadPrecision() {
   ui.play.disabled = true;
   ui.restart.disabled = true;
   ui.clearWaypoints.disabled = true;
+  ui.targetVelocityToggle.disabled = true;
   ui.precision.disabled = true;
   ui.prompt.disabled = true;
   ui.postprocess.disabled = true;
@@ -617,11 +784,13 @@ async function loadPrecision() {
   ui.play.disabled = false;
   ui.restart.disabled = false;
   ui.clearWaypoints.disabled = false;
+  ui.targetVelocityToggle.disabled = false;
   ui.precision.disabled = true;
   ui.prompt.disabled = !state.promptMetadata;
   ui.postprocess.disabled = false;
   setLoading(false);
   setStatus('就绪');
+  updateTargetVelocityUi();
   log(`${precisionLabel} 全 student 模型加载完成：${(performance.now() - start).toFixed(0)} ms`);
   telemetry('report', { event: 'models_ready', load_ms: performance.now() - start });
 }
@@ -773,7 +942,7 @@ function buildPathCondition({ historyLength, historyStart, translation }) {
     const { mean, std_eps: std } = manifest.root_stats;
     const historyEnd = historyStart + historyLength - 1;
     const windowEnd = historyStart + manifest.path_frames - 1;
-    // RootKeyframe2DSet defaults to dense_path=false.  A normal mouse click
+    // RootKeyframe2DSet defaults to dense_path=false. A normal mouse click
     // therefore contributes only one sparse x/z constraint at current+60.
     for (const waypoint of state.waypoints) {
       if (waypoint.frame <= historyEnd || waypoint.frame > windowEnd) continue;
@@ -787,13 +956,55 @@ function buildPathCondition({ historyLength, historyStart, translation }) {
   return path;
 }
 
+function buildFlowControlConditions({ historyLength, historyStart, translation }) {
+  // Rebuild at feed construction so path and heading always describe the same
+  // target-velocity command, even if a key arrived while another run drained.
+  refreshTargetVelocityGoals({ force: true });
+  const manualPath = buildPathCondition({ historyLength, historyStart, translation });
+  const velocity = packTargetVelocityConditions({
+    enabled: state.targetVelocityEnabled,
+    useHeading: Boolean(state.manifest.heading_conditioning_enabled),
+    goals: state.targetVelocityGoals,
+    historyStart,
+    historyLength,
+    pathFrames: state.manifest.path_frames,
+    translation: { x: translation[0], z: translation[2] },
+    rootMean: state.manifest.root_stats.mean,
+    rootStd: state.manifest.root_stats.std_eps,
+  });
+  // Existing mouse constraints remain stored when keyboard driving is enabled.
+  // At an exact frame collision the explicit mouse target wins, and its heading
+  // stays unconstrained instead of inheriting an unrelated velocity heading.
+  for (let frame = 0; frame < state.manifest.path_frames; frame += 1) {
+    const base = frame * 3;
+    if (manualPath[base + 2] > 0.5) {
+      velocity.headingCondition[base] = 0;
+      velocity.headingCondition[base + 1] = 0;
+      velocity.headingCondition[base + 2] = 0;
+    } else if (velocity.pathCondition[base + 2] > 0.5) {
+      manualPath[base] = velocity.pathCondition[base];
+      manualPath[base + 1] = velocity.pathCondition[base + 1];
+      manualPath[base + 2] = 1;
+    }
+  }
+  return {
+    pathCondition: manualPath,
+    headingCondition: velocity.headingCondition,
+  };
+}
+
 async function runFlow({ initial, historyHybrid, translation, firstHeading, historyStart }) {
   const totalStart = performance.now();
   const setupStart = performance.now();
   const m = state.manifest;
   const historyLength = initial ? 0 : m.history_frames;
   const noise = gaussianNoise(10 * m.hybrid_dim, 20260713 + state.generationCount * 7919);
-  const pathCondition = buildPathCondition({ historyLength, historyStart, translation });
+  const controlConditions = buildFlowControlConditions({
+    historyLength,
+    historyStart,
+    translation,
+  });
+  const pathCondition = controlConditions.pathCondition;
   const setupMs = performance.now() - setupStart;
   const feedStart = performance.now();
   const feeds = {
@@ -807,10 +1018,8 @@ async function runFlow({ initial, historyHybrid, translation, firstHeading, hist
     feeds.text_feature = selectedPromptTensor();
   }
   if (m.heading_conditioning_enabled) {
-    // Mouse waypoints use the released sparse root x/z constraint.  A zero
-    // validity channel explicitly means no separate keyboard-heading command.
     feeds.heading_condition = floatTensor(
-      new Float32Array(m.path_frames * 3),
+      controlConditions.headingCondition,
       [1, m.path_frames, 3],
     );
   }
@@ -834,6 +1043,7 @@ async function runFlow({ initial, historyHybrid, translation, firstHeading, hist
   return {
     cleanGeneration,
     pathCondition,
+    headingCondition: controlConditions.headingCondition,
     timing: {
       setup_ms: setupMs,
       feed_build_ms: feedBuildMs,
@@ -1159,6 +1369,12 @@ async function generateNext(reason = 'auto') {
     const flowed = await runFlow({ initial, historyHybrid, translation, firstHeading, historyStart });
     timing.flow = performance.now() - flowStart;
     timing.flow_detail = { ...flowed.timing, wall_total_ms: timing.flow };
+    const headingValidCount = flowed.headingCondition
+      ? flowed.headingCondition.reduce(
+        (count, value, index) => count + (index % 3 === 2 && value > 0.5 ? 1 : 0),
+        0,
+      )
+      : 0;
     const historyLength = initial ? 0 : state.manifest.history_frames;
     const protectedRootFrames = [];
     for (
@@ -1233,6 +1449,9 @@ async function generateNext(reason = 'auto') {
       log(`  encoder run=${timing.history_detail.session_run_ms.toFixed(2)} ms, copy=${timing.history_detail.output_copy_ms.toFixed(2)} ms`);
     }
     log(`  NFE=1 flow run=${timing.flow_detail.session_run_ms.toFixed(2)} ms, feeds=${timing.flow_detail.feed_build_ms.toFixed(2)} ms`);
+    if (state.targetVelocityEnabled) {
+      log(`  keyboard velocity: vx=${state.targetVelocityX.toFixed(2)}, vz=${state.targetVelocityZ.toFixed(2)}, path/heading goals=${state.targetVelocityGoals.length}/${headingValidCount}`);
+    }
     const displayDiagnostics = timing.decode_detail.postprocess.display_diagnostics;
     log(`  decoder run=${timing.decode_detail.decoder.session_run_ms.toFixed(2)} ms, finalize=${timing.decode_detail.finalize.total_ms.toFixed(2)} ms, display-post=${timing.decode_detail.postprocess.mode}/${timing.decode_detail.postprocess.display_filter_ms.toFixed(2)} ms, FK=${timing.decode_detail.postprocess.fk_ms.toFixed(2)} ms`);
     log(`  display delta: root RMS=${displayDiagnostics.root_rms_deviation_m.toFixed(4)} m, max=${displayDiagnostics.root_max_deviation_m.toFixed(4)} m, endpoint=${displayDiagnostics.root_endpoint_deviation_m.toFixed(6)} m, pose mean=${displayDiagnostics.pose_mean_abs_normalized.toExponential(2)}`);
@@ -1254,6 +1473,13 @@ async function generateNext(reason = 'auto') {
       timing_ms: timing,
       gpu_profile: gpuProfile,
       waypoint_errors: waypointErrors,
+      target_velocity: {
+        enabled: state.targetVelocityEnabled,
+        x: state.targetVelocityX,
+        z: state.targetVelocityZ,
+        goal_count: state.targetVelocityGoals.length,
+        heading_valid_count: headingValidCount,
+      },
     };
     telemetry('report', completedReport);
   } catch (error) {
@@ -1294,9 +1520,14 @@ function updateUi() {
   ui.postprocessValue.textContent = state.lastPostprocessMs > 0
     ? `${mode.label} · ${state.lastPostprocessMs.toFixed(2)} ms/${state.lastPostprocessFrames}帧`
     : mode.label;
+  updateTargetVelocityUi();
 }
 
 function restart() {
+  if (targetVelocityReplanTimer !== null) {
+    clearTimeout(targetVelocityReplanTimer);
+    targetVelocityReplanTimer = null;
+  }
   state.epoch += 1;
   state.playing = false;
   state.frameIndex = 0;
@@ -1309,6 +1540,9 @@ function restart() {
   state.lastPostprocessMs = 0;
   state.lastPostprocessFrames = 0;
   state.replanRequested = false;
+  state.targetVelocityGoals = [];
+  state.targetVelocityLastUpdateFrame = -1;
+  if (state.targetVelocityEnabled && state.manifest) refreshTargetVelocityGoals({ force: true, frameIndex: 0 });
   setStatus('已清空');
   updatePlayLabel();
   updateUi();
@@ -1439,7 +1673,7 @@ async function selectPostprocessMode(modeValue, { rebuild = true } = {}) {
 function clearWaypoints() {
   const count = state.waypoints.length;
   state.waypoints = [];
-  log(`已清空 ${count} 个 root waypoint；已生成动作保留。`);
+  log(`已清空 ${count} 个鼠标 root waypoint；键盘目标速度状态与已生成动作保留。`);
   updateUi();
   telemetry('report', { event: 'waypoints_cleared', cleared_count: count });
 }
@@ -1449,6 +1683,7 @@ function togglePlay() {
   state.lastTick = performance.now();
   state.frameAccumulator = 0;
   updatePlayLabel();
+  if (state.playing && state.targetVelocityEnabled) refreshTargetVelocityGoals({ force: true });
   if (state.playing && !state.motionFrames.length) generateNext('start');
   else setStatus(state.playing ? '播放中' : '已暂停');
 }
@@ -1533,6 +1768,14 @@ function drawTimeline() {
     timelineCtx.moveTo(x, 19); timelineCtx.lineTo(x + 6, 25); timelineCtx.lineTo(x, 31); timelineCtx.lineTo(x - 6, 25);
     timelineCtx.closePath(); timelineCtx.fill();
   }
+  for (const goal of state.targetVelocityGoals) {
+    if (goal.frame < range.start || goal.frame > range.end) continue;
+    const x = xForFrame(goal.frame);
+    timelineCtx.fillStyle = '#ff6633';
+    timelineCtx.beginPath();
+    timelineCtx.moveTo(x, 18); timelineCtx.lineTo(x + 5, 25); timelineCtx.lineTo(x, 32); timelineCtx.lineTo(x - 5, 25);
+    timelineCtx.closePath(); timelineCtx.fill();
+  }
 
   const currentX = xForFrame(state.frameIndex);
   timelineCtx.strokeStyle = '#f0f6ff';
@@ -1559,6 +1802,7 @@ function onTimelineClick(event) {
   state.suppressNextTick = true;
   updatePlayLabel();
   setStatus('时间轴定位');
+  if (state.targetVelocityEnabled) refreshTargetVelocityGoals({ force: true });
   updateUi();
 }
 
@@ -1614,6 +1858,48 @@ function drawTrajectory() {
   overlayCtx.strokeStyle = 'rgba(61, 200, 165, .65)';
   overlayCtx.lineWidth = 2;
   overlayCtx.stroke();
+}
+
+function drawTargetVelocityArrow() {
+  if (!state.targetVelocityEnabled) return;
+  const magnitude = Math.hypot(state.targetVelocityX, state.targetVelocityZ);
+  if (magnitude <= TARGET_VELOCITY_DEFAULTS.arrowVisibilityThreshold) return;
+  const root = currentDisplayRootPosition();
+  const start = project(root.x, 0.025, root.z);
+  const end = project(
+    root.x + state.targetVelocityX * TARGET_VELOCITY_DEFAULTS.arrowScale,
+    0.025,
+    root.z + state.targetVelocityZ * TARGET_VELOCITY_DEFAULTS.arrowScale,
+  );
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+  const screenLength = Math.hypot(dx, dy);
+  if (screenLength < 1e-5) return;
+  const ux = dx / screenLength;
+  const uy = dy / screenLength;
+  const headLength = 10;
+  const headWidth = 5.5;
+  const baseX = end.x - ux * headLength;
+  const baseY = end.y - uy * headLength;
+
+  overlayCtx.strokeStyle = '#ff6b32';
+  overlayCtx.lineWidth = 4;
+  overlayCtx.lineCap = 'round';
+  overlayCtx.beginPath();
+  overlayCtx.moveTo(start.x, start.y);
+  overlayCtx.lineTo(baseX, baseY);
+  overlayCtx.stroke();
+  overlayCtx.fillStyle = '#ff6b32';
+  overlayCtx.beginPath();
+  overlayCtx.moveTo(end.x, end.y);
+  overlayCtx.lineTo(baseX - uy * headWidth, baseY + ux * headWidth);
+  overlayCtx.lineTo(baseX + uy * headWidth, baseY - ux * headWidth);
+  overlayCtx.closePath();
+  overlayCtx.fill();
+  overlayCtx.fillStyle = '#ff9a65';
+  overlayCtx.beginPath();
+  overlayCtx.arc(start.x, start.y, 3, 0, Math.PI * 2);
+  overlayCtx.fill();
 }
 
 function drawTarget() {
@@ -1774,6 +2060,7 @@ function render(now) {
     while (state.frameAccumulator >= 1 && !state.generating && state.frameIndex < state.motionFrames.length - 1) {
       state.frameIndex += 1;
       state.frameAccumulator -= 1;
+      refreshTargetVelocityGoals();
       maybeAutoReplan();
     }
   }
@@ -1786,6 +2073,7 @@ function render(now) {
   overlayCtx.clearRect(0, 0, state.width, state.height);
   drawGrid();
   drawTrajectory();
+  drawTargetVelocityArrow();
   drawTarget();
   drawCharacterModel();
   drawSkeleton();
@@ -1796,6 +2084,13 @@ function render(now) {
 
 function onCanvasClick(event) {
   if (!state.ready || state.benchmarking) return;
+  ui.canvas.focus({ preventScroll: true });
+  if (state.targetVelocityEnabled) {
+    setStatus('键盘速度控制中');
+    log('当前为键盘目标速度模式；按 T 关闭后才能放置鼠标 waypoint。');
+    ui.canvas.focus({ preventScroll: true });
+    return;
+  }
   const rect = ui.canvas.getBoundingClientRect();
   const target = unprojectGround(event.clientX - rect.left, event.clientY - rect.top);
   const currentFrame = state.motionFrames.length ? state.frameIndex : 0;
@@ -1813,6 +2108,56 @@ function onCanvasClick(event) {
   telemetry('report', { event: 'waypoint', target: waypoint, dense_path: false });
   updateUi();
   if (state.motionFrames.length) generateNext('waypoint');
+}
+
+function isEditableKeyboardTarget(target) {
+  if (!(target instanceof Element)) return false;
+  const tag = target.tagName;
+  return target.isContentEditable
+    || tag === 'INPUT'
+    || tag === 'TEXTAREA'
+    || tag === 'SELECT'
+    || tag === 'BUTTON';
+}
+
+function onKeyboardDown(event) {
+  if (isEditableKeyboardTarget(event.target) || !state.ready || state.benchmarking) return;
+  const velocityAction = normalizeVelocityKey(event.key);
+  if (velocityAction === 'toggle') {
+    if (event.repeat) return;
+    event.preventDefault();
+    setTargetVelocityEnabled(!state.targetVelocityEnabled);
+    return;
+  }
+  if (velocityAction && velocityAction !== 'toggle') {
+    if (!state.targetVelocityEnabled) return;
+    event.preventDefault();
+    pressedVelocityKeys.add(event.key);
+    updateTargetVelocityUi();
+    const now = performance.now();
+    const last = velocityKeyLastHandledAt.get(event.key) ?? -Infinity;
+    if (now - last < 100) return;
+    velocityKeyLastHandledAt.set(event.key, now);
+    applyTargetVelocityKeyboardKey(event.key);
+    return;
+  }
+  if ((event.key === ' ' || event.code === 'Space') && !event.repeat) {
+    event.preventDefault();
+    togglePlay();
+  }
+}
+
+function onKeyboardUp(event) {
+  if (!pressedVelocityKeys.delete(event.key)) return;
+  velocityKeyLastHandledAt.delete(event.key);
+  updateTargetVelocityUi();
+}
+
+function clearPressedVelocityKeys() {
+  if (!pressedVelocityKeys.size) return;
+  pressedVelocityKeys.clear();
+  velocityKeyLastHandledAt.clear();
+  updateTargetVelocityUi();
 }
 
 function percentile(sorted, probability) {
@@ -2226,6 +2571,26 @@ async function executeDemoCommand(job) {
     const mode = resolvePostprocessMode(command.mode);
     if (mode.id !== command.mode) throw new Error(`未知显示后处理模式: ${command.mode}`);
     await selectPostprocessMode(mode.id);
+  } else if (action === 'target_velocity') {
+    const enabled = Boolean(command.enabled);
+    const x = Number(command.x);
+    const z = Number(command.z);
+    if (![x, z].every(Number.isFinite)) throw new Error('服务器 target velocity 非 finite');
+    setTargetVelocityEnabled(enabled, { scheduleReplan: false });
+    state.targetVelocityX = Math.max(-5, Math.min(5, x));
+    state.targetVelocityZ = Math.max(-5, Math.min(5, z));
+    if (enabled) refreshTargetVelocityGoals({ force: true });
+    else {
+      state.targetVelocityGoals = [];
+      state.targetVelocityLastUpdateFrame = -1;
+    }
+    updateTargetVelocityUi();
+    updateUi();
+    log(
+      `remote target velocity: ${enabled ? '开启' : '关闭'}, `
+      + `vx=${state.targetVelocityX.toFixed(2)}, vz=${state.targetVelocityZ.toFixed(2)} m/s`,
+    );
+    if (state.motionFrames.length) await generateNext('remote_target_velocity');
   } else if (action === 'reload') {
     // Give the command completion report time to reach the server first.
     const reloadUrl = new URL(window.location.href);
@@ -2251,6 +2616,10 @@ async function executeDemoCommand(job) {
       generated_frames: state.motionFrames.length,
       generation_count: state.generationCount,
       waypoint_count: state.waypoints.length,
+      target_velocity_enabled: state.targetVelocityEnabled,
+      target_velocity_x: state.targetVelocityX,
+      target_velocity_z: state.targetVelocityZ,
+      target_velocity_goal_count: state.targetVelocityGoals.length,
       postprocess_mode: state.postprocessMode,
     },
     benchmark: action === 'benchmark' ? window.__ardyBenchmark?.result : undefined,
@@ -2356,6 +2725,10 @@ ui.play.addEventListener('click', togglePlay);
 ui.restart.addEventListener('click', restart);
 ui.clearWaypoints.addEventListener('click', clearWaypoints);
 ui.modelToggle.addEventListener('click', toggleCharacterModel);
+ui.targetVelocityToggle.addEventListener('click', () => {
+  setTargetVelocityEnabled(!state.targetVelocityEnabled);
+  ui.canvas.focus({ preventScroll: true });
+});
 ui.postprocess.addEventListener('change', () => {
   selectPostprocessMode(ui.postprocess.value).catch((error) => {
     console.error(error);
@@ -2372,6 +2745,9 @@ ui.prompt.addEventListener('change', () => {
 ui.canvas.addEventListener('click', onCanvasClick);
 ui.timeline.addEventListener('click', onTimelineClick);
 window.addEventListener('resize', resizeCanvas);
+window.addEventListener('keydown', onKeyboardDown);
+window.addEventListener('keyup', onKeyboardUp);
+window.addEventListener('blur', clearPressedVelocityKeys);
 
 if (serverBridgeEnabled) {
   setInterval(() => telemetry('heartbeat'), 2000);

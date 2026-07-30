@@ -26,6 +26,8 @@ The public demo provides:
 - NFE=1 FP16 autoregressive generation at a 20 FPS motion timeline;
 - start, pause, restart, and continuous 40-frame continuation;
 - mouse-selected sparse root waypoints;
+- original-style keyboard target velocity: `T` toggles control, `Up/Down`
+  changes speed by 0.2 m/s, and `Left/Right` turns by 30 degrees;
 - the official 9,084-vertex ARDY CoreSkin character, with an instant
   show/hide toggle and skeleton fallback;
 - a visible frame/time timeline and waypoint markers;
@@ -36,6 +38,12 @@ The public page is static. Arbitrary new text is not encoded in the browser;
 the selector uses an offline-precomputed prompt bank. The Llama teacher text
 encoder and the Qwen student text encoder are not part of the deployed motion
 network and are not downloaded at runtime.
+
+Keyboard steering is a model input rather than a display-only shortcut. The
+browser integrates a rolling two-second trajectory into four sparse goals and
+feeds both `path_condition [1,64,3]` and normalized
+`heading_condition [1,64,3]` to the NFE=1 flow model. Turn keyboard control off
+to place mouse waypoints.
 
 ## Deployed network
 

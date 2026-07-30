@@ -7,14 +7,14 @@
     <link rel="stylesheet" href="./infinite_demo/demo.css" />
   </head>
   <body>
-    <canvas id="viewport" aria-label="ARDY 骨架动画与目标点选择区域"></canvas>
+    <canvas id="viewport" tabindex="0" aria-label="ARDY 骨架动画、目标点选择与键盘速度控制区域"></canvas>
     <canvas id="model-viewport" aria-hidden="true"></canvas>
     <canvas id="overlay-viewport" aria-hidden="true"></canvas>
 
     <header class="topbar">
       <div>
         <h1>ARDY Student <span>WebGPU</span></h1>
-        <p>NFE=1 无限自回归 · 鼠标点击地面选择目标</p>
+        <p>NFE=1 无限自回归 · 鼠标 waypoint · 键盘目标速度</p>
       </div>
       <div class="badges">
         <span id="gpu-badge" class="badge pending">检测 GPU</span>
@@ -30,6 +30,18 @@
       <div class="control-row">
         <button id="clear-waypoints-button" disabled>清空所有选点</button>
         <button id="model-toggle-button" aria-pressed="true" disabled>加载人体模型…</button>
+      </div>
+      <div class="control-row single">
+        <button id="target-velocity-button" class="velocity-toggle" aria-pressed="false" disabled>键盘控制 T：关闭</button>
+      </div>
+      <div id="velocity-keys" class="velocity-keys" aria-label="目标速度方向键状态">
+        <span>调速/转向</span>
+        <div class="key-cluster">
+          <kbd data-velocity-key="ArrowUp">↑</kbd>
+          <kbd data-velocity-key="ArrowLeft">←</kbd>
+          <kbd data-velocity-key="ArrowDown">↓</kbd>
+          <kbd data-velocity-key="ArrowRight">→</kbd>
+        </div>
       </div>
 
       <label>
@@ -58,12 +70,13 @@
         <div><span>状态</span><strong id="state-value">初始化</strong></div>
         <div><span>当前帧</span><strong id="frame-value">0 / 0</strong></div>
         <div><span>目标点</span><strong id="target-value">未设置</strong></div>
+        <div><span>目标速度</span><strong id="target-velocity-value">关闭 · 按 T 开启</strong></div>
         <div><span>上一轮生成</span><strong id="timing-value">—</strong></div>
         <div><span>显示后处理</span><strong id="postprocess-value">原始（对照）</strong></div>
         <div><span>角色显示</span><strong id="model-visibility-value">官方 CoreSkin</strong></div>
       </div>
 
-      <p class="hint">左键点击地面设置当前帧 +60 的稀疏 waypoint。“人体模型”复用官方 CoreSkin 蒙皮，只控制显示；后处理也不回灌模型 history。推理期间时间冻结，不跳帧。</p>
+      <p class="hint">左键点击地面设置当前帧 +60 的稀疏 waypoint。按 <b>T</b> 切换键盘控制；<b>↑/↓</b> 每次调速 0.2 m/s，<b>←/→</b> 每次转向 30°。两种控制模式互斥。推理期间时间冻结，不跳帧。</p>
 
       <details>
         <summary>运行日志</summary>
@@ -73,6 +86,7 @@
 
     <div class="legend">
       <span><i class="dot target"></i>目标</span>
+      <span><i class="dot velocity"></i>目标速度</span>
       <span><i class="dot path"></i>生成轨迹</span>
       <span><i class="dot actor"></i>官方 CoreSkin / 骨架</span>
     </div>
@@ -81,7 +95,7 @@
       <div class="timeline-head">
         <strong id="timeline-time">00:00.00</strong>
         <span id="timeline-frame">frame 0</span>
-        <span class="timeline-note">绿色：已生成　橙色：2D Root waypoint</span>
+        <span class="timeline-note">绿色：已生成　橙色：鼠标 waypoint　红橙：键盘速度</span>
       </div>
       <canvas id="timeline-canvas"></canvas>
     </section>

@@ -269,6 +269,7 @@ class CompareHandler(SimpleHTTPRequestHandler):
                     "clear_waypoints",
                     "prompt",
                     "postprocess",
+                    "target_velocity",
                     "reload",
                 }:
                     raise ValueError(f"unsupported demo action: {action}")
@@ -296,6 +297,17 @@ class CompareHandler(SimpleHTTPRequestHandler):
                     if mode not in {"raw", "interp", "seam", "root", "pose", "balanced", "strong"}:
                         raise ValueError(f"unsupported postprocess mode: {mode}")
                     command = {"mode": mode}
+                elif action == "target_velocity":
+                    enabled = bool(command.get("enabled", True))
+                    x = float(command.get("x", 0.0))
+                    z = float(command.get("z", 0.0))
+                    if not math.isfinite(x) or not math.isfinite(z):
+                        raise ValueError("target velocity components must be finite")
+                    command = {
+                        "enabled": enabled,
+                        "x": max(-5.0, min(5.0, x)),
+                        "z": max(-5.0, min(5.0, z)),
+                    }
             except (ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
                 self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
                 return
@@ -305,9 +317,11 @@ class CompareHandler(SimpleHTTPRequestHandler):
                 "command": command,
                 "status": "pending",
                 "minimum_protocol": (
-                    4 if action == "postprocess"
+                    5 if action == "target_velocity"
+                    else (4 if action == "postprocess"
                     else (3 if action in {"prompt", "reload"}
                     else (2 if action == "precision_probe" else 1)
+                    )
                     )
                 ),
                 "created_at": datetime.now(timezone.utc).isoformat(),
@@ -503,12 +517,26 @@ class CompareHandler(SimpleHTTPRequestHandler):
 class CompareServer(ThreadingHTTPServer):
     def __init__(self, server_address, handler_class):
         super().__init__(server_address, handler_class)
+        self.ssl_context: ssl.SSLContext | None = None
         self.state_lock = threading.Lock()
         self.clients: dict[str, dict] = {}
         self.jobs: list[dict] = []
         self.demo_clients: dict[str, dict] = {}
         self.demo_jobs: list[dict] = []
         self.demo_reports: list[dict] = []
+
+    def get_request(self):
+        request, client_address = super().get_request()
+        if self.ssl_context is not None:
+            # Keep the accept loop responsive when a client (or a port scan)
+            # opens the HTTPS port without completing a TLS handshake.  The
+            # handshake is performed lazily by the request worker thread.
+            request = self.ssl_context.wrap_socket(
+                request,
+                server_side=True,
+                do_handshake_on_connect=False,
+            )
+        return request, client_address
 
 
 def main() -> None:
@@ -526,7 +554,7 @@ def main() -> None:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(certfile=args.certfile, keyfile=args.keyfile)
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+        server.ssl_context = context
         scheme = "https"
     print(f"ARDY WebGPU compare server: {scheme}://{args.bind}:{args.port}/", flush=True)
     try:

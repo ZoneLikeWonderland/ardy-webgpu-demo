@@ -24,7 +24,8 @@ body {
   height: 100%;
   display: block;
 }
-#viewport { z-index: 0; cursor: crosshair; touch-action: none; }
+#viewport { z-index: 0; cursor: crosshair; touch-action: none; outline: none; }
+#viewport.velocity-driving { cursor: default; }
 #model-viewport { z-index: 1; opacity: 1; pointer-events: none; }
 #overlay-viewport { z-index: 2; pointer-events: none; }
 
@@ -73,7 +74,41 @@ button, select {
 }
 button { cursor: pointer; font-weight: 650; }
 button.primary { border-color: #3bbd9c; background: #16866f; }
+button.velocity-toggle[aria-pressed="true"] {
+  border-color: #ff7a32;
+  background: rgba(177, 67, 20, .72);
+  color: #fff2e9;
+}
 button:disabled, select:disabled { opacity: .45; cursor: wait; }
+
+.velocity-keys {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 32px;
+  margin: -5px 0 10px;
+  padding: 5px 7px 5px 10px;
+  border: 1px solid rgba(74, 91, 111, .28);
+  border-radius: 9px;
+  background: rgba(5, 9, 15, .48);
+  color: #64768c;
+  font-size: 10px;
+}
+.velocity-keys.active { border-color: rgba(255, 122, 50, .38); color: #e8a177; }
+.key-cluster { display: flex; gap: 4px; }
+kbd {
+  min-width: 25px;
+  padding: 3px 5px;
+  border: 1px solid #35465b;
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  background: #101923;
+  color: #8596aa;
+  font: 650 12px/1 ui-monospace, SFMono-Regular, Consolas, monospace;
+  text-align: center;
+}
+.velocity-keys.active kbd { color: #d9e4ef; }
+kbd.pressed { border-color: #ff8b4b; background: #ad461d; color: #fff; transform: translateY(1px); }
 
 label { display: grid; grid-template-columns: 1fr 150px; align-items: center; gap: 10px; margin-top: 7px; color: #8797ab; font-size: 12px; }
 select { padding: 0 9px; }
@@ -126,6 +161,7 @@ pre { max-height: 140px; margin: 8px 0 0; padding: 10px; overflow: auto; border-
 #timeline-canvas { display: block; width: 100%; height: 57px; cursor: pointer; }
 .dot { display: inline-block; width: 7px; height: 7px; margin-right: 6px; border-radius: 50%; }
 .dot.target { background: #ffae58; }
+.dot.velocity { background: #ff6b32; }
 .dot.path { background: #49bfa6; }
 .dot.actor { background: #d7e9ff; }
 
@@ -155,7 +191,7 @@ pre { max-height: 140px; margin: 8px 0 0; padding: 10px; overflow: auto; border-
   .topbar { inset: 16px 16px auto; }
   .controls { left: 16px; bottom: 16px; width: calc(100vw - 32px); }
   .legend { display: none; }
-  .timeline { left: 16px; right: 16px; bottom: 376px; height: 92px; }
+  .timeline { left: 16px; right: 16px; bottom: 462px; height: 92px; }
   .timeline-note { display: none; }
   .badges { flex-direction: column; align-items: flex-end; }
 }

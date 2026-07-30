@@ -125,12 +125,18 @@ def main() -> None:
     assert "if (serverBridgeEnabled)" in demo_js
     assert "loadCoreSkinRenderer" in demo_js
     assert "./infinite_demo/assets/core_skin.json" in demo_js
+    assert "const frontendProtocol = 5" in demo_js
+    assert "from './target_velocity.js'" in demo_js
+    assert "controlConditions.headingCondition" in demo_js
     assert (site / "infinite_demo/skin_renderer.js").is_file()
+    assert (site / "infinite_demo/target_velocity.js").is_file()
     for page_name in ("index.html", "infinite_demo.html"):
         page = (site / page_name).read_text()
         assert 'id="model-viewport"' in page
         assert 'id="overlay-viewport"' in page
         assert 'id="model-toggle-button"' in page
+        assert 'id="target-velocity-button"' in page
+        assert 'data-velocity-key="ArrowUp"' in page
 
     for path in site.rglob("*"):
         if not path.is_file():
