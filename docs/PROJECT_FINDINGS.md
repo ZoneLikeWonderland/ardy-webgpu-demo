@@ -1964,3 +1964,10 @@ matched-time 的收益仍然强烈依赖 weight×iterations，并非单调。最
   解码、逐帧积分、path/heading 对齐和深色页面真实 feed 接线；与既有后处理及
   CoreSkin 回归合计 10 项。公开版继续从静态 `motion_stats.json` 读取统计量，
   telemetry/remote bridge 默认关闭，推理仍完全发生在访问者 WebGPU。
+- 功能通过 PR
+  [#2](https://github.com/ZoneLikeWonderland/ardy-webgpu-demo/pull/2)
+  squash 合并为 `8268e0379ace8d26299468be822778a62e89c82b`。Pages workflow
+  [run 30527770648](https://github.com/ZoneLikeWonderland/ardy-webgpu-demo/actions/runs/30527770648)
+  的 bundle verifier、10 项前端测试、artifact upload 与 deploy 全部成功。公网
+  `demo.js` 和 `target_velocity.js` 与该 commit 发布文件逐字节一致；后者 SHA256
+  为 `52bcacc0f9d64c40dd76b3e8927bafcf5db11d5aaa923429dc98f73e10795b7b`。
