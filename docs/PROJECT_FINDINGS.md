@@ -1947,3 +1947,20 @@ matched-time 的收益仍然强烈依赖 weight×iterations，并非单调。最
 - 数值回归覆盖完整 bundle/hash、bind pose 以及非 bind 五权重姿态。独立 row-major
   LBS 参考与 JavaScript 对拍通过；Pages CI 同时运行两项后处理测试和三项 CoreSkin
   测试，共 5 项，无需安装 npm dependency。
+
+## 2026-07-30：深色 Pages 前端接入原版键盘目标速度
+
+- 深色 WebGPU 页面新增 Target Velocity 开关、方向键提示、实时 `vx/vz/speed`、
+  橙色地面速度箭头和时间轴 keyframe。`T` 开关控制；`↑/↓` 每次增减
+  `0.2 m/s`；`←/→` 每次转向 `30°`；X/Z 分量分别限制在
+  `[-5,5] m/s`。开启时从当前 330D motion 的 root velocity 特征初始化。
+- 控制不是显示模拟。页面以当前 raw root 和有限差分速度为起点，在 20 FPS 下逐帧
+  积分两秒速度过渡，取 `+10/+20/+30/+40` 四个目标，同时写入
+  `path_condition [1,64,3]` 与归一化 `heading_condition [1,64,3]`。
+  heading 使用 `atan2(vz,vx)`，再按 root cos/sin mean/std 归一化。
+- 键盘连发以 140 ms 合并为一次重规划，四帧滚动更新只更新约束，不机械启动推理。
+  推理期间仍冻结动画且不补播耗时。键盘模式开启时禁用新的鼠标选点，关闭后恢复。
+- 新增独立的 `target_velocity.js` 与五项回归，覆盖按键旋转/限幅、root velocity
+  解码、逐帧积分、path/heading 对齐和深色页面真实 feed 接线；与既有后处理及
+  CoreSkin 回归合计 10 项。公开版继续从静态 `motion_stats.json` 读取统计量，
+  telemetry/remote bridge 默认关闭，推理仍完全发生在访问者 WebGPU。

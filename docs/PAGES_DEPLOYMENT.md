@@ -10,6 +10,12 @@ rendered by a dependency-free WebGL2 layer above the grid and below the
 trajectory/skeleton overlay. The character surface is opaque; hiding it does
 not change ONNX state, playback, waypoints, or display postprocessing.
 
+The dark frontend also exposes the original target-velocity keyboard semantics:
+`T` toggles steering, `Up/Down` changes speed by 0.2 m/s, and `Left/Right`
+turns by 30 degrees. The page builds four rolling goals over two seconds and
+feeds both path and normalized heading conditions into the student. This
+control path is fully client-side and does not require the optional bridge.
+
 The Pages build uses an explicit `site/` allowlist. It does not upload local
 training data, checkpoints other than the active ONNX release, raw evaluations,
 credentials, TLS material, or the local Python comparison server.
@@ -29,8 +35,8 @@ acceleration, and `shader-f16` for this release.
 The GitHub Actions workflow verifies every model size and SHA-256 from the
 manifest, verifies the CoreSkin bundle and five-weight LBS regression, rejects
 extra ONNX files and workstation-only strings in `site/`, runs the
-display-postprocessing tests, uploads the static artifact, and deploys it
-through the official Pages actions.
+display-postprocessing and target-velocity numerical tests, uploads the static
+artifact, and deploys it through the official Pages actions.
 
 ## Repository visibility
 

@@ -27,8 +27,8 @@ jobs:
       - name: Verify static bundle
         run: python3 tools/verify_public_bundle.py site
 
-      - name: Test display postprocessing
-        run: node --test tests/frontend/postprocess.test.mjs tests/frontend/postprocess.real.test.mjs tests/frontend/skin_renderer.test.mjs
+      - name: Test frontend numerics
+        run: npm test
 
       - name: Configure Pages
         uses: actions/configure-pages@v6
